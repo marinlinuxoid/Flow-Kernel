@@ -62,6 +62,7 @@ static int drv2624_stop(struct drv2624_data *pDRV2624);
 static int drv2624_recover(struct drv2624_data *pDRV2624);
 static unsigned char *rtp_data;
 static void drv2624_set_mode_reg(struct drv2624_data *pDRV2624, char WorkMode);
+static int drv2624_scale_rtp_amplitude(int data, u16 ff_gain);
 
 static void get_command_str(struct drv2624_data *pDRV2624)
 {
@@ -78,6 +79,8 @@ static void get_command_str(struct drv2624_data *pDRV2624)
 			__func__, command, data, pDRV2624->mnVibratorPlaying);
 
 		if (command == 'w') {
+			data = drv2624_scale_rtp_amplitude(
+				data, READ_ONCE(pDRV2624->ff_gain));
 			nResult =
 			    drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT,
 					      data);
@@ -451,15 +454,44 @@ static unsigned char drv2624_calc_rtp_input(int level, u16 ff_gain)
 	return (unsigned char)clamp_t(u32, scaled, 1U, 0x7fU);
 }
 
-static unsigned char drv2624_calc_ram_scale(u16 ff_gain)
+static int drv2624_scale_rtp_amplitude(int data, u16 ff_gain)
 {
-	if (ff_gain >= 0xc000U)
-		return PERCENTAGE_100;
-	if (ff_gain >= 0x8000U)
-		return PERCENTAGE_75;
-	if (ff_gain >= 0x4000U)
+	bool negative = data < 0;
+	u32 magnitude = negative ? (u32)(-(s64)data) : (u32)data;
+	u32 scaled;
+
+	if (magnitude > 0x7fU)
+		magnitude = 0x7fU;
+	/* RTP frames are already 7-bit amplitudes; apply only FF_GAIN. */
+	scaled = (magnitude * (u32)ff_gain + 0x7fffU) / 0xffffU;
+	return negative ? -(int)scaled : (int)scaled;
+}
+
+/*
+ * Firmware (RAM) effects have fixed amplitude bytes. The DRV2624 can only
+ * select 100/75/50/25% through CONTROL2[1:0]. Honour both the per-effect
+ * FF_PERIODIC magnitude and the global FF_GAIN, and return 0xff to mute.
+ */
+static unsigned char drv2624_calc_ram_scale(int magnitude, u16 ff_gain)
+{
+	u64 effective;
+	u64 percent;
+
+	if (magnitude <= 0 || ff_gain == 0)
+		return 0xff;
+	if (magnitude > 0x7fff)
+		magnitude = 0x7fff;
+
+	effective = (u64)magnitude * ff_gain;
+	percent = (effective * 100ULL + (0x7fffULL * 0xffffULL) / 2ULL) /
+		  (0x7fffULL * 0xffffULL);
+	if (percent < 38ULL)
+		return PERCENTAGE_25;
+	if (percent < 63ULL)
 		return PERCENTAGE_50;
-	return PERCENTAGE_25;
+	if (percent < 88ULL)
+		return PERCENTAGE_75;
+	return PERCENTAGE_100;
 }
 
 static enum hrtimer_restart vibrator_timer_func(struct hrtimer *timer)
@@ -1800,6 +1832,7 @@ static void config_effect_playing(struct drv2624_data *pDRV2624)
 static void haptics_playback_work_routine(struct work_struct *work)
 {
 	int nResult = 0;
+	unsigned char scale;
 	struct drv2624_data *pDRV2624 =
 	    container_of(work, struct drv2624_data, haptics_playback_work);
 	mutex_lock(&pDRV2624->lock);
@@ -1819,11 +1852,24 @@ static void haptics_playback_work_routine(struct work_struct *work)
 	switch (pDRV2624->mnWorkMode) {
 	case DRV2624_RAM_MODE:
 		dev_dbg(pDRV2624->dev, "%s:DRV2624_RAM_MODE enter\n", __func__);
-		nResult = drv2624_set_bits(
-			pDRV2624, DRV2624_REG_CONTROL2, SCALE_MASK,
-			drv2624_calc_ram_scale(READ_ONCE(pDRV2624->ff_gain)));
+		scale = drv2624_calc_ram_scale(
+			pDRV2624->play.magnitude,
+			READ_ONCE(pDRV2624->ff_gain));
+		if (scale > PERCENTAGE_25) {
+			dev_dbg(pDRV2624->dev,
+				"%s: magnitude=%d gain=%u -> muted\n",
+				__func__, pDRV2624->play.magnitude,
+				READ_ONCE(pDRV2624->ff_gain));
+			goto end;
+		}
+		nResult = drv2624_set_bits(pDRV2624, DRV2624_REG_CONTROL2,
+					   SCALE_MASK, scale);
 		if (nResult < 0)
 			break;
+		dev_dbg(pDRV2624->dev,
+			"%s: magnitude=%d gain=%u -> CONTROL2 scale=%u\n",
+			__func__, pDRV2624->play.magnitude,
+			READ_ONCE(pDRV2624->ff_gain), scale);
 		nResult = drv2624_playEffect(pDRV2624);
 		if ((nResult >= 0) && pDRV2624->mbIRQUsed) {
 			drv2624_enableIRQ(pDRV2624, NO);
@@ -1864,6 +1910,8 @@ static void haptics_playback_work_routine(struct work_struct *work)
 		}
 		pDRV2624->play.rtp_input = drv2624_calc_rtp_input(
 			pDRV2624->play.magnitude, READ_ONCE(pDRV2624->ff_gain));
+		if (pDRV2624->play.rtp_input == 0)
+			goto end;
 		nResult = drv2624_reg_write(pDRV2624, DRV2624_REG_RTP_INPUT,
 					    pDRV2624->play.rtp_input);
 		if (nResult < 0)
@@ -1953,9 +2001,16 @@ static void haptics_set_gain_work_routine(struct work_struct *work)
 	    container_of(work, struct drv2624_data, haptics_set_gain_work);
 	u16 gain = READ_ONCE(pDRV2624->ff_gain);
 	int nResult = 0;
+	unsigned char scale;
 
 	mutex_lock(&pDRV2624->lock);
-	if (pDRV2624->mnWorkMode == DRV2624_RTP_MODE) {
+	/*
+	 * Only FF_CONSTANT owns RTP_INPUT while playing. NEW_RTP pattern
+	 * streams switch mnWorkMode to RTP too, but their per-frame
+	 * amplitudes come from get_command_str() and already read ff_gain.
+	 */
+	if (pDRV2624->mnWorkMode == DRV2624_RTP_MODE &&
+	    pDRV2624->mnEffectType == FF_CONSTANT) {
 		pDRV2624->play.rtp_input =
 		    drv2624_calc_rtp_input(pDRV2624->play.magnitude, gain);
 		if (pDRV2624->mnVibratorPlaying)
@@ -1963,9 +2018,16 @@ static void haptics_set_gain_work_routine(struct work_struct *work)
 						    DRV2624_REG_RTP_INPUT,
 						    pDRV2624->play.rtp_input);
 	} else if (pDRV2624->mnWorkMode == DRV2624_RAM_MODE) {
-		nResult = drv2624_set_bits(pDRV2624, DRV2624_REG_CONTROL2,
-					   SCALE_MASK,
-					   drv2624_calc_ram_scale(gain));
+		scale = drv2624_calc_ram_scale(pDRV2624->play.magnitude, gain);
+		if (scale > PERCENTAGE_25) {
+			/* Mute a running firmware effect; next playback stays silent. */
+			if (pDRV2624->mnVibratorPlaying)
+				nResult = drv2624_stop(pDRV2624);
+		} else {
+			nResult = drv2624_set_bits(pDRV2624,
+						   DRV2624_REG_CONTROL2,
+						   SCALE_MASK, scale);
+		}
 	}
 	if (nResult < 0)
 		dev_err(pDRV2624->dev, "%s: failed to apply gain: %d\n",
